@@ -40,6 +40,69 @@ def bulkrename(folder, *options):
     return main([str(folder), *options])
 
 
+def test_json_preview_is_one_plan_in_natural_order(folder, capsys):
+    fill(folder, "sub/img10.txt", "sub/img2.txt")
+    before = contents(folder)
+    assert bulkrename(folder, "--json", "-r", "--name", "photo{n}") == 0
+    result = capsys.readouterr()
+    assert result.err == ""
+    assert json.loads(result.out) == {
+        "renames": [
+            {"old": "sub/img2.txt", "new": "sub/photo1.txt"},
+            {"old": "sub/img10.txt", "new": "sub/photo2.txt"},
+        ],
+        "collisions": [],
+    }
+    assert contents(folder) == before
+    assert logs(folder) == []
+
+
+def test_json_preview_includes_collisions_and_keeps_failure_status(folder, capsys):
+    fill(folder, "a.txt", "b.txt")
+    before = contents(folder)
+    assert bulkrename(folder, "--name", "same", "--json") == 1
+    result = capsys.readouterr()
+    assert result.err == ""
+    plan = json.loads(result.out)
+    assert [rename["new"] for rename in plan["renames"]] == ["same.txt", "same.txt"]
+    assert len(plan["collisions"]) == 1
+    assert "same.txt" in plan["collisions"][0]
+    assert contents(folder) == before
+    assert logs(folder) == []
+
+
+def test_json_preview_can_be_empty(folder, capsys):
+    assert bulkrename(folder, "--json", "--prefix", "x_") == 0
+    assert json.loads(capsys.readouterr().out) == {"renames": [], "collisions": []}
+
+
+def test_json_undo_preview_keeps_the_log_and_reports_missing_files(folder, capsys):
+    fill(folder, "a.txt", "b.txt")
+    assert bulkrename(folder, "--apply", "--prefix", "x_") == 0
+    capsys.readouterr()
+    (folder / "x_b.txt").rename(folder / "other.txt")
+    before = contents(folder)
+    log = logs(folder)[0]
+    saved = log.read_bytes()
+    assert bulkrename(folder, "--undo", "--json") == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "renames": [{"old": "x_a.txt", "new": "a.txt"}],
+        "collisions": [],
+        "missing": ["x_b.txt"],
+    }
+    assert contents(folder) == before
+    assert log.read_bytes() == saved
+
+
+def test_json_rejects_apply(folder):
+    fill(folder, "a.txt")
+    with pytest.raises(SystemExit) as exc:
+        bulkrename(folder, "--json", "--apply", "--prefix", "x_")
+    assert exc.value.code == 2
+    assert contents(folder) == {"a.txt": "a.txt"}
+    assert logs(folder) == []
+
+
 def test_dry_run_is_the_default_and_changes_nothing(folder, capsys):
     fill(folder, "a.txt", "b.txt")
     assert bulkrename(folder, "--prefix", "x_") == 0

@@ -45,7 +45,7 @@ python -m pip install git+https://github.com/Vasilis414/bulkrename-cli
 ## Usage
 
 ```
-bulkrename [FOLDER] [RULES] [--apply]
+bulkrename [FOLDER] [RULES] [--apply | --json]
 ```
 
 ```sh
@@ -64,6 +64,22 @@ bulkrename photos --case kebab
 # Change the extension itself
 bulkrename photos --find "\.jpeg$" --replace ".jpg" --include-ext
 ```
+
+### JSON preview
+
+Use `--json` to print one plan instead of the usual preview. For example, with
+just `beach.jpg` in the folder:
+
+```console
+$ bulkrename photos --prefix trip_ --json
+{"renames": [{"old": "beach.jpg", "new": "trip_beach.jpg"}], "collisions": []}
+```
+
+Paths are relative to the selected folder and use `/` as the separator.
+An empty plan has an empty `renames` list. A collision still prints the plan
+but adds descriptions to `collisions` and exits with code 1. An undo preview
+(`--undo --json`) also lists any skipped filenames under `missing`.
+JSON mode never applies changes and cannot be combined with `--apply`.
 
 ### Rules
 

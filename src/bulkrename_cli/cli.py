@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 from typing import List, Optional, Sequence
@@ -33,7 +34,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("folder", nargs="?", type=Path, default=Path("."),
                         help="folder with the files (default: current folder)")
-    parser.add_argument("--apply", action="store_true", help="really rename (or undo)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="really rename (or undo)")
+    mode.add_argument("--json", action="store_true", help="print the dry-run plan as JSON")
     parser.add_argument("--undo", action="store_true",
                         help="revert the latest applied run in this folder")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -76,6 +79,24 @@ def _print_renames(renames: Sequence[Rename], root: Path) -> None:
         print(f"  {_relative(rename.source, root)} -> {_relative(rename.target, root)}")
 
 
+def _json_plan(renames: Sequence[Rename], root: Path, missing: Sequence[str] = ()) -> int:
+    collisions = find_collisions(renames)
+    plan = {
+        "renames": [
+            {
+                "old": r.source.relative_to(root).as_posix(),
+                "new": r.target.relative_to(root).as_posix(),
+            }
+            for r in renames
+        ],
+        "collisions": collisions,
+    }
+    if missing:
+        plan["missing"] = [Path(name).as_posix() for name in missing]
+    print(json.dumps(plan))
+    return 1 if collisions else 0
+
+
 def _files(count: int) -> str:
     return f"{count} file{'' if count == 1 else 's'}"
 
@@ -88,35 +109,41 @@ def _refuse_collisions(renames: Sequence[Rename]) -> None:
         )
 
 
-def _rename(root: Path, rules: Rules, args: argparse.Namespace) -> None:
+def _rename(root: Path, rules: Rules, args: argparse.Namespace) -> int:
     extensions: List[str] = [ext for group in args.ext for ext in group.split(",") if ext.strip()]
     files = find_files(root, extensions, args.recursive, args.hidden)
     renames = plan_renames(files, rules)
+    if args.json:
+        return _json_plan(renames, root)
     if not renames:
         print("Nothing to rename.")
-        return
+        return 0
     _print_renames(renames, root)
     _refuse_collisions(renames)
     if not args.apply:
         print(f"Dry run: {_files(len(renames))} would be renamed. Add --apply to do it.")
-        return
+        return 0
     log = apply_renames(root, renames)
     print(f"Renamed {_files(len(renames))}. Undo log: {log.name}")
+    return 0
 
 
-def _undo(root: Path, apply: bool) -> None:
+def _undo(root: Path, args: argparse.Namespace) -> int:
     log = latest_log(root)
     renames, missing = plan_undo(log)
+    if args.json:
+        return _json_plan(renames, root, missing)
     _print_renames(renames, root)
     for name in missing:
         print(f"bulkrename: warning: {name} no longer exists, skipped", file=sys.stderr)
     _refuse_collisions(renames)
-    if not apply:
+    if not args.apply:
         print(f"Dry run: {_files(len(renames))} would be restored. Add --apply to do it.")
-        return
+        return 0
     execute(renames)
     log.unlink()
     print(f"Restored {_files(len(renames))}.")
+    return 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -156,11 +183,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not root.is_dir():
             raise RenameError(f"not a folder: {root}")
         if rules is None:
-            _undo(root, args.apply)
-        else:
-            _rename(root, rules, args)
+            return _undo(root, args)
+        return _rename(root, rules, args)
     except (RenameError, ValueError, OSError) as exc:
         sys.stdout.flush()
         print(f"bulkrename: error: {exc}", file=sys.stderr)
         return 1
-    return 0
