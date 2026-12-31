@@ -1,5 +1,4 @@
 import json
-import os
 from pathlib import Path
 
 import pytest
@@ -121,7 +120,9 @@ def test_case_only_change(folder):
     # Meaningful on case-insensitive systems, where the target "exists".
     fill(folder, "Photo.txt")
     assert bulkrename(folder, "--case", "lower", "--apply") == 0
-    assert os.listdir(folder).count("photo.txt") == 1
+    assert contents(folder) == {"photo.txt": "Photo.txt"}
+    assert bulkrename(folder, "--undo", "--apply") == 0
+    assert contents(folder) == {"Photo.txt": "Photo.txt"}
 
 
 def test_swap(folder):
@@ -134,14 +135,14 @@ def test_swap(folder):
 def test_failure_halfway_rolls_back(folder, monkeypatch, capsys):
     fill(folder, "1.txt", "2.txt", "3.txt")
     before = contents(folder)
-    real_rename = os.rename
+    real_rename = engine._move
 
     def flaky(source, target):
         if Path(target).name == "4.txt":
             raise PermissionError("disk says no")
         real_rename(source, target)
 
-    monkeypatch.setattr(engine.os, "rename", flaky)
+    monkeypatch.setattr(engine, "_move", flaky)
     assert bulkrename(folder, "--name", "{n}", "--start", "2", "--apply") == 1
     assert contents(folder) == before and logs(folder) == []
     assert "rolled back" in capsys.readouterr().err
@@ -209,7 +210,7 @@ def test_undo_after_a_crash_between_moves(folder):
 def test_failed_rollback_keeps_the_log_for_undo(folder, monkeypatch, capsys):
     fill(folder, "a.txt", "b.txt")
     before = contents(folder)
-    real_rename = os.rename
+    real_rename = engine._move
 
     def broken(source, target):
         if Path(source).name != "a.txt":
@@ -217,7 +218,7 @@ def test_failed_rollback_keeps_the_log_for_undo(folder, monkeypatch, capsys):
         real_rename(source, target)
 
     with monkeypatch.context() as patch:
-        patch.setattr(engine.os, "rename", broken)
+        patch.setattr(engine, "_move", broken)
         assert bulkrename(folder, "--prefix", "x_", "--apply") == 1
     assert "could not restore" in capsys.readouterr().err
     assert set(contents(folder)) == {"x_a.txt", "b.txt"}
@@ -275,4 +276,64 @@ def test_nothing_to_rename(folder, capsys):
     fill(folder, "a.txt")
     assert bulkrename(folder, "-f", "zzz", "--apply") == 0
     assert "Nothing to rename" in capsys.readouterr().out
+    assert logs(folder) == []
+
+
+@pytest.mark.parametrize("finalized", [1, 2, 3])
+def test_undo_recovers_interrupted_cycle(folder, finalized):
+    fill(folder, "a", "b", "c")
+    a, b, c = (folder / name for name in ("a", "b", "c"))
+    moves = [engine.make_rename(source, target) for source, target in ((a, b), (b, c), (c, a))]
+    before = contents(folder)
+    log = folder / (engine.LOG_PREFIX + "1.json")
+    engine._write_log(log, folder, moves)
+    for move in moves:
+        engine._move(move.source, move.temp)
+    for move in moves[:finalized]:
+        engine._move(move.temp, move.target)
+
+    assert bulkrename(folder, "--undo", "--apply") == 0
+    assert contents(folder) == before
+    assert logs(folder) == []
+
+
+def test_new_destination_after_preflight_is_never_overwritten(folder, monkeypatch):
+    fill(folder, "a")
+    source, target = folder / "a", folder / "b"
+    original_move = engine._move
+
+    def late_file(old, new):
+        target.write_text("created during the run")
+        original_move(old, new)
+
+    monkeypatch.setattr(engine, "_move", late_file)
+    with pytest.raises(engine.RenameError, match="rolled back"):
+        engine.execute([engine.make_rename(source, target)])
+    assert contents(folder) == {"a": "a", "b": "created during the run"}
+
+
+def test_legacy_completed_log_can_still_be_undone(folder):
+    fill(folder, "new")
+    log = folder / (engine.LOG_PREFIX + "1.json")
+    log.write_text(json.dumps({
+        "version": 1, "complete": True,
+        "renames": [{"folder": ".", "old": "old", "new": "new", "temp": ".temp"}],
+    }))
+    assert bulkrename(folder, "--undo", "--apply") == 0
+    assert contents(folder) == {"old": "new"}
+
+
+def test_retry_after_interrupted_undo_of_swap(folder):
+    fill(folder, "a", "b")
+    before = contents(folder)
+    a, b = folder / "a", folder / "b"
+    log = engine.apply_renames(folder, [engine.make_rename(a, b), engine.make_rename(b, a)])
+    planned, missing = engine.plan_undo(log)
+    assert not missing
+    for move in planned:
+        engine._move(move.source, move.temp)
+    engine._move(planned[0].temp, planned[0].target)
+
+    assert bulkrename(folder, "--undo", "--apply") == 0
+    assert contents(folder) == before
     assert logs(folder) == []

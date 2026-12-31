@@ -31,3 +31,4 @@ jobs:
       - run: python -m pip install ".[test]"
       - run: python -m pytest
       - run: bulkrename --version
+      - run: python -m bulkrename_cli --help

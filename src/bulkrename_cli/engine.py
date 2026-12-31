@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import json
 import os
 import re
@@ -16,7 +18,7 @@ from bulkrename_cli.rules import Rules, split_name
 
 LOG_PREFIX = ".bulkrename-undo-"
 TEMP_PREFIX = ".bulkrename-tmp-"
-LOG_VERSION = 1
+LOG_VERSION = 2
 
 _WINDOWS_RESERVED = re.compile(r"(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?", re.IGNORECASE)
 
@@ -166,10 +168,23 @@ def find_collisions(renames: Sequence[Rename]) -> List[str]:
 
 
 def _move(source: Path, target: Path) -> None:
-    # os.rename silently replaces files on POSIX, so look right before moving.
-    if os.path.lexists(target):
-        raise FileExistsError(f"{str(target)!r} already exists")
-    os.rename(source, target)
+    """Rename atomically, refusing to replace an existing destination."""
+    if sys.platform == "win32":
+        os.rename(source, target)
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    old, new = os.fsencode(source), os.fsencode(target)
+    if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        at_fdcwd, rename_noreplace = -100, 1
+        status = libc.renameat2(at_fdcwd, old, at_fdcwd, new, rename_noreplace)
+    elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        rename_excl = 0x4
+        status = libc.renamex_np(old, new, rename_excl)
+    else:
+        raise OSError(errno.ENOTSUP, "atomic no-replace rename is unavailable", str(target))
+    if status != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(target))
 
 
 def execute(renames: Sequence[Rename]) -> None:
@@ -183,7 +198,11 @@ def execute(renames: Sequence[Rename]) -> None:
     staged = [rename for rename in renames if key(rename.target) in sources]
     direct = [rename for rename in renames if key(rename.target) not in sources]
     moves = (
-        [(rename.source, rename.temp) for rename in staged]
+        [
+            (rename.source, rename.temp)
+            for rename in staged
+            if rename.source != rename.temp
+        ]
         + [(rename.source, rename.target) for rename in direct]
         + [(rename.temp, rename.target) for rename in staged]
     )
@@ -211,17 +230,28 @@ def execute(renames: Sequence[Rename]) -> None:
 # --- undo log ------------------------------------------------------------
 
 
-def _write_log(path: Path, root: Path, renames: Sequence[Rename], complete: bool) -> None:
+def _file_id(path: Path) -> Optional[Tuple[int, int]]:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _write_log(path: Path, root: Path, renames: Sequence[Rename]) -> None:
     entries = [
         {
             "folder": rename.source.parent.relative_to(root).as_posix(),
             "old": rename.source.name,
             "new": rename.target.name,
             "temp": rename.temp.name,
+            "file_id": _file_id(rename.source),
         }
         for rename in renames
     ]
-    data = {"version": LOG_VERSION, "complete": complete, "renames": entries}
+    if any(not entry["file_id"] or not entry["file_id"][1] for entry in entries):
+        raise OSError("cannot record a stable identity for each source file")
+    data = {"version": LOG_VERSION, "renames": entries}
     # Written aside first, so that a crash never leaves a truncated log.
     draft = path.with_name(f"{TEMP_PREFIX}{uuid.uuid4().hex}")
     try:
@@ -242,20 +272,16 @@ def apply_renames(root: Path, renames: Sequence[Rename]) -> Path:
     log = root / f"{LOG_PREFIX}{stamp}.json"
     try:
         # Logged before the first rename: a killed process can still be undone.
-        _write_log(log, root, renames, complete=False)
+        _write_log(log, root, renames)
     except OSError as exc:
         raise RenameError(f"nothing was renamed, cannot write the undo log: {exc}") from exc
     try:
         execute(renames)
     except RollbackError:
         raise  # Keep the log: it is what can still bring the files back.
-    except BaseException:
+    except RenameError:
         log.unlink()
         raise
-    try:
-        _write_log(log, root, renames, complete=True)
-    except OSError:
-        pass  # The first version of the log is still good enough to undo.
     return log
 
 
@@ -270,29 +296,62 @@ def plan_undo(log: Path) -> Tuple[List[Rename], List[str]]:
     """Return the renames that revert ``log``, and the names that are gone."""
     try:
         data = json.loads(log.read_text(encoding="utf-8"))
-        if data["version"] != LOG_VERSION:
-            raise ValueError(f"unsupported version {data['version']!r}")
-        complete = bool(data["complete"])
+        version = data["version"]
+        if version not in (1, LOG_VERSION):
+            raise ValueError(f"unsupported version {version!r}")
+        complete = bool(data["complete"]) if version == 1 else False
         entries = [
-            (Path(entry["folder"]), entry["old"], entry["new"], entry["temp"])
+            (
+                Path(entry["folder"]), entry["old"], entry["new"], entry["temp"],
+                tuple(entry["file_id"]) if version == LOG_VERSION else None,
+            )
             for entry in data["renames"]
         ]
-        for folder, *names in entries:
+        for folder, old, new, temp, identity in entries:
+            names = (old, new, temp)
             # A log must not be able to reach files outside its own folder.
             if folder.is_absolute() or folder.drive or ".." in folder.parts:
                 raise ValueError(f"unsafe folder {str(folder)!r}")
+            (log.parent / folder).resolve().relative_to(log.parent.resolve())
+            if identity is not None and (
+                len(identity) != 2 or not all(type(value) is int for value in identity)
+                or identity[1] <= 0 or not temp.startswith(TEMP_PREFIX)
+            ):
+                raise ValueError("invalid file identity or temporary name")
             if any(n in ("", "..") or "\\" in n or Path(n).name != n for n in names):
                 raise ValueError("unsafe file name")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise RenameError(f"cannot use undo log {log.name}: {exc}") from exc
 
     renames, missing = [], []
-    for folder, old, new, temp in entries:
+    folder_names: Dict[Path, Set[str]] = {}
+    claimed: Set[Path] = set()
+    for folder, old, new, temp, identity in entries:
         base = log.parent / folder
-        if os.path.lexists(base / temp):
+        if identity is not None:
+            if base not in folder_names:
+                # Read actual spellings so a case-only rename works in both
+                # directions on a case-insensitive filesystem.
+                folder_names[base] = set(os.listdir(base)) if base.is_dir() else set()
+            matches = {
+                base / name for name in (old, new, temp)
+                if name in folder_names[base] and _file_id(base / name) == identity
+            }
+            if len(matches) > 1 or matches & claimed:
+                raise RenameError(f"cannot identify a unique file for {str(folder / old)!r}")
+            if not matches:
+                missing.append(str(folder / new))
+                continue
+            source = matches.pop()
+            claimed.add(source)
+            if source.name != old:
+                renames.append(Rename(source, base / old, base / temp))
+        elif os.path.lexists(base / temp):
             renames.append(make_rename(base / temp, base / old))
         elif not complete and os.path.lexists(base / old):
-            continue  # The interrupted run never got to this file.
+            if os.path.lexists(base / new):
+                raise RenameError(f"ambiguous legacy undo log for {str(folder / old)!r}")
+            continue
         elif os.path.lexists(base / new):
             # Reusing the logged temporary name keeps an interrupted undo repeatable.
             renames.append(Rename(base / new, base / old, base / temp))

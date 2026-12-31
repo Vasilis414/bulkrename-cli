@@ -100,9 +100,10 @@ files whenever you no longer need them.
 The exit code is `0` on success, `1` if the run was refused or failed, and `2`
 for wrong usage.
 
-> The check for existing files happens right before each rename. As with any
-> such tool, avoid running it while another program is creating files in the
-> same folder.
+Each move uses the operating system's atomic no-overwrite rename. Applying or
+undoing a plan requires filesystem support for that operation. If a batch is
+interrupted, rerun `--undo` to preview recovery and use `--undo --apply` to
+restore the original names.
 
 ## Contributing
 
