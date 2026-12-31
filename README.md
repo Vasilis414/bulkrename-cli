@@ -3,12 +3,11 @@
 [![CI](https://github.com/Vasilis414/bulkrename-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/Vasilis414/bulkrename-cli/actions/workflows/ci.yml)
 ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-<!-- Enable after the first PyPI release:
-[![PyPI](https://img.shields.io/pypi/v/bulkrename-cli)](https://pypi.org/project/bulkrename-cli/)
--->
 
 Rename many files at once without the fear of losing any. You always see a
 preview first, existing files are never overwritten, and every run can be undone.
+
+## Demo
 
 ```console
 $ bulkrename photos --name "trip_{n}" --pad 3
